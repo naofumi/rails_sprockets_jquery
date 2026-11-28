@@ -10,7 +10,7 @@
   "dependencies": {
     "@hotwired/stimulus": "^3.2.2",
     "@hotwired/turbo-rails": "^8.0.13",
-    "@types/jquery": "^3.5.32",
-    "jquery": "^3.7.1"
+    "@types/jquery": "^4.0.1",
+    "jquery": "^4.1.0"
   }
 }

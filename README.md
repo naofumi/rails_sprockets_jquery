@@ -12,7 +12,7 @@ We assume that you have Ruby and Node installed and that you have cloned this re
 
 ```
 bundle install
-npm install
+npm ci
 bin/dev
 ```
 

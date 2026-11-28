@@ -1,7 +1,7 @@
 source "https://rubygems.org"
 
 # Bundle edge Rails instead: gem "rails", github: "rails/rails", branch: "main"
-gem "rails", "~> 8.0.2"
+gem "rails", "~> 8.1.0"
 # Use sqlite3 as the database for Active Record
 gem "sqlite3", ">= 2.1"
 # Use the Puma web server [https://github.com/puma/puma]
@@ -58,6 +58,6 @@ group :test do
   gem "selenium-webdriver"
 end
 
-gem "sprockets-rails", "~> 3.5", require: 'sprockets/railtie'
+gem "sprockets-rails", "~> 3.5", require: "sprockets/railtie"
 
 gem "jsbundling-rails", "~> 1.3"

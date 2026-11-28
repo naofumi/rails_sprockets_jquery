@@ -58,6 +58,6 @@ group :test do
   gem "selenium-webdriver"
 end
 
-gem "sprockets-rails", "~> 3.5", require: 'sprockets/railtie'
+gem "sprockets-rails", "~> 3.5", require: "sprockets/railtie"
 
 gem "jsbundling-rails", "~> 1.3"

@@ -1,32 +1,148 @@
 name: Dependabot auto-merge
 
+# Arm GitHub auto-merge on Dependabot pull requests, including majors.
+# Other pull requests are ignored.
+#
+# main's ruleset requires the verify check (strict / up-to-date). Native
+# auto-merge waits for that check. A workflow_run merge is only needed when
+# a repo has no required checks, because auto-merge would otherwise merge as
+# soon as it is enabled.
+#
+# Replaces the old pull_request_target workflow (startup_failure on public
+# repos without an Actions policy allowing that event). Runs on pull_request,
+# push to main, and workflow_dispatch so open Dependabot PRs can be re-armed
+# without PATs or branch updates.
+
 on:
-  pull_request_target:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
     branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
+  checks: read
+
+concurrency:
+  group: dependabot-auto-merge
+  cancel-in-progress: false
 
 jobs:
-  auto-merge:
+  dependabot:
     if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.user.login == 'dependabot[bot]' &&
+       github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Enable auto-merge behind the required CI check
+      - name: Enable auto-merge for Dependabot pull requests
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/rules/branches/main" | jq -e '
-            any(.[]; .type == "required_status_checks" and
-              .parameters.strict_required_status_checks_policy and
-              any(.parameters.required_status_checks[]; .context == "verify"))
-          ' > /dev/null
-          gh pr merge "$PR_URL" --auto --squash --match-head-commit "$HEAD_SHA"
+          set -uo pipefail
+
+          # True when every ruleset-required check on the head succeeded and
+          # every check that is not success is outside that required set.
+          required_checks_green() {
+            local number="$1"
+            local sha required checks
+            sha=$(gh pr view "$number" --repo "$REPO" --json headRefOid --jq .headRefOid) || return 1
+            required=$(gh api "repos/${REPO}/rules/branches/${BASE_REF}" \
+              --jq '[.[] | select(.type=="required_status_checks") | .parameters.required_status_checks[].context] | unique') || return 1
+            checks=$(gh api "repos/${REPO}/commits/${sha}/check-runs?filter=latest&per_page=100" \
+              --jq '{total: .total_count, checks: [.check_runs[] | {name, conclusion}]}') || return 1
+            jq -e -n --argjson required "$required" --argjson payload "$checks" '
+              ($required | length) > 0
+              and ($payload.total == ($payload.checks | length))
+              and all($required[]; . as $name | any($payload.checks[]; .name == $name and .conclusion == "success"))
+              and all($payload.checks[];
+                    .conclusion == "success" or (.name as $n | $required | index($n) | not))
+            ' >/dev/null
+          }
+
+          merge_now() {
+            local number="$1"
+            local output
+            echo "#$number is mergeable; merging now"
+            if output=$(gh pr merge "$number" --repo "$REPO" --squash 2>&1); then
+              printf '%s\n' "$output"
+              return 0
+            fi
+            printf '%s\n' "$output" >&2
+            return 1
+          }
+
+          merge_one() {
+            local number="$1"
+            local output method state
+
+            if output=$(gh pr merge "$number" --repo "$REPO" --auto --squash 2>&1); then
+              printf '%s\n' "$output"
+              return 0
+            fi
+            printf '%s\n' "$output" >&2
+
+            # `gh pr merge --auto` fails with "in clean status" when the pull
+            # request is already green. Merge it now. "in unstable status" is
+            # that case plus a non-required check still non-green (often an
+            # earlier failed run of this job). Merge only after every required
+            # check on this head succeeded.
+            if printf '%s\n' "$output" | grep -Eqi 'in clean status|already mergeable'; then
+              merge_now "$number"
+              return $?
+            fi
+            if printf '%s\n' "$output" | grep -Eqi 'in unstable status' && required_checks_green "$number"; then
+              merge_now "$number"
+              return $?
+            fi
+
+            method=$(gh pr view "$number" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest.mergeMethod // ""' || true)
+            if [ "$method" = "SQUASH" ]; then
+              echo "Auto-merge already enabled for #$number"
+              return 0
+            fi
+
+            state=$(gh pr view "$number" --repo "$REPO" --json state --jq '.state' || true)
+            if [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ]; then
+              echo "#$number is $state"
+              return 0
+            fi
+
+            echo "Could not enable auto-merge for #$number"
+            return 1
+          }
+
+          failed=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            merge_one "$PR_NUMBER" || failed=1
+          else
+            found=0
+            while IFS= read -r number; do
+              [ -z "$number" ] && continue
+              found=1
+              merge_one "$number" || failed=1
+            done < <(
+              gh pr list \
+                --repo "$REPO" \
+                --base main \
+                --state open \
+                --author "app/dependabot" \
+                --limit 100 \
+                --json number,isDraft \
+                --jq '.[] | select(.isDraft | not) | .number'
+            )
+            if [ "$found" -eq 0 ]; then
+              echo "No open Dependabot pull requests"
+            fi
+          fi
+
+          # Never let one PR's failure exit the whole job as a hard stop for
+          # the list path; still surface failure so the run is marked failed.
+          exit "$failed"
